@@ -143,6 +143,11 @@ dependencies = [
     # callbacks (the accurate-progress work in this same plan depends on tqdm).
     "huggingface_hub>=1.7",
     "hf-xet>=1.1",
+    # httpx2 (cliente HTTP do huggingface_hub) chama Decompressor.process(..., output_buffer_limit=)
+    # do Brotli 1.2; a imagem Docker herda o Brotli 1.1.0 do conda base e o `uv pip install .` sem
+    # --upgrade o mantém, então todo download do Hub com Content-Encoding br quebra ("process() takes
+    # no keyword arguments") e o OmniVoice não carrega um tokenizer fora do cache. Piso explícito.
+    "Brotli>=1.2.0",
     # Audiobook PDF ingest (/audiobook/import). Pure-Python, MIT, zero native
     # deps → identical behaviour on macOS/Windows/Linux (default-parity rule).
     # EPUB + plaintext stay stdlib-only; only PDF needs a real parser, and
