@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
+from core.cloudflare_access import STATE_KEY as _ACCESS_EMAIL_KEY, is_admin_email
 from services.admin_sessions import (
     AdminSessionStore,
 )
@@ -35,6 +36,7 @@ class PrincipalKind(str, Enum):
     PIN = "pin"
     API_KEY = "api_key"
     ADMIN_SESSION = "admin_session"
+    ACCESS = "cloudflare_access"
 
 
 class CredentialTransport(str, Enum):
@@ -55,6 +57,13 @@ class AuthPrincipal:
 
     def allows(self, capability: str) -> bool:
         return capability in self.capabilities
+
+    @property
+    def remote_admin(self) -> bool:
+        """Whether this identity may administer the backend remotely."""
+        return self.kind in {PrincipalKind.API_KEY, PrincipalKind.ADMIN_SESSION} or (
+            self.kind is PrincipalKind.ACCESS and self.allows("admin")
+        )
 
 
 @dataclass(frozen=True)
@@ -324,6 +333,25 @@ def _attach_principal(connection, principal: AuthPrincipal) -> AuthPrincipal:
     return principal
 
 
+def _access_principal(connection) -> AuthPrincipal | None:
+    """Identity verified by CloudflareAccessMiddleware, if any.
+
+    The browser attaches it by itself, like a cookie, so it is reported as the
+    cookie transport and state-changing requests stay behind the CSRF check.
+    """
+    scope = getattr(connection, "scope", None)
+    state = scope.get("state") if isinstance(scope, dict) else None
+    email = state.get(_ACCESS_EMAIL_KEY) if isinstance(state, dict) else None
+    if not email or not remote_api_key():
+        return None
+    return AuthPrincipal(
+        PrincipalKind.ACCESS,
+        ADMIN_CAPABILITIES if is_admin_email(email) else CONSUME_CAPABILITIES,
+        credential_id=f"access:{email}",
+        transport=CredentialTransport.COOKIE,
+    )
+
+
 def _candidate_principal(
     connection,
     candidate: _CredentialCandidate,
@@ -395,6 +423,15 @@ def resolve_principal(
         principal = _candidate_principal(connection, candidate, configured_key, store)
         if principal is not None:
             return _attach_principal(connection, principal)
+        # A leftover cookie is not an explicit choice: a session that ended
+        # must not lock out someone Access has just identified.
+        if candidate.transport in {
+            CredentialTransport.COOKIE,
+            CredentialTransport.LEGACY_COOKIE,
+        }:
+            principal = _access_principal(connection)
+            if principal is not None:
+                return _attach_principal(connection, principal)
         # An explicit, non-empty credential is authoritative. Do not silently
         # fall back to network or PIN trust after an invalid higher-priority
         # credential was presented.
@@ -407,6 +444,9 @@ def resolve_principal(
             ),
         )
 
+    principal = _access_principal(connection)
+    if principal is not None:
+        return _attach_principal(connection, principal)
     if is_local_host(host):
         return _attach_principal(
             connection,

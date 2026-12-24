@@ -97,10 +97,7 @@ def _request_presents_admin_credential(
     PIN and trusted-network principals remain consumption-only.
     """
     principal = principal_for(request)
-    if principal.kind not in {
-        PrincipalKind.API_KEY,
-        PrincipalKind.ADMIN_SESSION,
-    }:
+    if not principal.remote_admin:
         return False
     if principal.transport not in {
         CredentialTransport.COOKIE,
@@ -114,6 +111,33 @@ def _request_presents_admin_credential(
             side_effectful_get=side_effectful_get,
         )
     return True
+
+
+# Admin-router routes the ordinary voice screens need: warm-up and memory
+# status, limits, and cleaning a microphone take. Exact paths only; everything
+# else on those routers stays administrative.
+_ACCESS_MEMBER_ROUTES = frozenset({
+    ("GET", "/model/status"),
+    ("GET", "/model/loaded"),
+    ("GET", "/sysinfo"),
+    ("GET", "/system/info"),
+    ("POST", "/clean-audio"),
+})
+
+
+def _access_member(request) -> bool:
+    principal = principal_for(request)
+    return principal.kind is PrincipalKind.ACCESS and not principal.remote_admin
+
+
+def _access_member_route(request) -> bool:
+    if not _access_member(request):
+        return False
+    method = str(getattr(request, "method", "GET")).upper()
+    path = str((getattr(request, "scope", None) or {}).get("path", ""))
+    if (method, path) not in _ACCESS_MEMBER_ROUTES:
+        return False
+    return method in SAFE_HTTP_METHODS or cookie_csrf_allowed(request)
 
 
 def require_consumer(request: Request) -> None:
@@ -182,7 +206,7 @@ def require_loopback(request: Request) -> None:
     raise HTTPException(status_code=403, detail="loopback origin required")
 
 
-def _admin_gate_403() -> None:
+def _admin_gate_403(request=None) -> None:
     """Raise the admin-gate 403 with a detail that states what would ACTUALLY
     satisfy the gate. The bundled UI routes any 403 whose detail mentions
     "admin api key" to the API-key login form (frontend ``client.ts``; the
@@ -196,7 +220,12 @@ def _admin_gate_403() -> None:
     the plain loopback detail, because only loopback can use admin there.
     Naming the key in those cases would trap a LAN-share guest in a login
     form that can never succeed (#1213, #1525; PR #1569 review).
+
+    A signed-in Cloudflare Access member is refused without naming the key too:
+    the login form would replace the whole app over one setting.
     """
+    if request is not None and _access_member(request):
+        raise HTTPException(status_code=403, detail="administrator access required")
     raise HTTPException(
         status_code=403,
         detail=(
@@ -241,7 +270,9 @@ def check_admin(request: Request) -> None:
             return
         if _request_presents_admin_credential(request):
             return
-    _admin_gate_403()
+        if _access_member_route(request):
+            return
+    _admin_gate_403(request)
 
 
 def require_admin_action(request: Request) -> None:
@@ -261,7 +292,7 @@ def require_admin_action(request: Request) -> None:
         side_effectful_get=True,
     ):
         return
-    _admin_gate_403()
+    _admin_gate_403(request)
 
 
 def require_desktop(request: Request) -> None:
@@ -308,8 +339,6 @@ def require_native_access(request: Request) -> None:
 
 
 def ws_remote_authorized(websocket) -> bool:
-    """Whether the canonical WS principal has a remote admin credential."""
-    return principal_for(websocket).kind in {
-        PrincipalKind.API_KEY,
-        PrincipalKind.ADMIN_SESSION,
-    }
+    """Whether the WS principal presented an API key, session or Access identity."""
+    principal = principal_for(websocket)
+    return principal.remote_admin or principal.kind is PrincipalKind.ACCESS
