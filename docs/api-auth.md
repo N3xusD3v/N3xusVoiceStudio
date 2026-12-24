@@ -205,6 +205,32 @@ to the ambient-cookie CSRF check.
 
 ---
 
+## Cloudflare Access sign-in
+
+When a Cloudflare Access application protects the backend's host name, people
+who pass its policy can use the web UI without the API key. Set, next to
+`OMNIVOICE_API_KEY`:
+
+| Env var | Value |
+|---|---|
+| `OMNIVOICE_ACCESS_TEAM_DOMAIN` | `<team>.cloudflareaccess.com` |
+| `OMNIVOICE_ACCESS_AUD` | the application's Audience (AUD) tag |
+| `OMNIVOICE_ACCESS_ADMIN_EMAILS` | comma-separated e-mails that may administer |
+
+The backend verifies the signature, issuer, audience and expiry of the
+`Cf-Access-Jwt-Assertion` header on every request, so the header cannot be forged
+by a client that bypasses Cloudflare. It downloads the team's public signing keys
+from `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`.
+
+- **Who may enter** is decided by the Access policy. Members get consumption
+  rights, plus the model and system status the voice screens show and microphone
+  cleanup. Settings, logs, engines and pronunciation stay administrative.
+- **Administrators** are only the listed e-mails.
+- **Service tokens** carry no e-mail and still need the API key.
+- With either of the first two variables unset, the feature is off.
+
+---
+
 ## Dictation WebSocket
 
 The live-dictation stream at **`ws://<host>:3900/ws/transcribe`** carries its

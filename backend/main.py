@@ -1836,6 +1836,7 @@ class BearerKeyMiddleware:
             PrincipalKind.TRUSTED_NETWORK,
             PrincipalKind.API_KEY,
             PrincipalKind.ADMIN_SESSION,
+            PrincipalKind.ACCESS,
         }:
             if scope["type"] == "websocket":
                 # Reject the handshake; 1008 = policy violation.
@@ -1906,6 +1907,11 @@ app.add_middleware(BearerKeyMiddleware)
 # inside CORS so preflights reach CORS and refusals keep their CORS headers.
 from core.browser_guard import BrowserGuardMiddleware
 app.add_middleware(BrowserGuardMiddleware, is_public_path=_is_public_path)
+
+# Outside every gate: they all read the principal, and the first read is final.
+# Inert unless OMNIVOICE_ACCESS_TEAM_DOMAIN and OMNIVOICE_ACCESS_AUD are set.
+from core.cloudflare_access import CloudflareAccessMiddleware
+app.add_middleware(CloudflareAccessMiddleware)
 
 app.add_middleware(
     CORSMiddleware,

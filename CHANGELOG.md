@@ -15,6 +15,7 @@ metadata and the backend fallback mirror it.
 ### Added
 
 - GitHub Sponsors is now the lead way to support VoiceStudio — on the Support page, the footer support menu, the repository Sponsor button, and SPONSORS.md (#2918)
+- Teams behind Cloudflare Access can use the web UI with their Access sign-in instead of the API key; only listed e-mails administer (#3)
 
 ### Changed
 
