@@ -9,7 +9,8 @@ import {
   generateBudgetSettled,
   reportedGenerateBudget,
 } from './generate-budget';
-import type { CloneGenerateInput, GenerateResult } from './types';
+import { listHistory } from './history';
+import type { CloneGenerateInput, GenerateResult, HistoryItem } from './types';
 import { beginAppActivity } from '@/lib/app-activity';
 import { createStreamingPreview } from '@/lib/audio/streaming-preview';
 
@@ -388,6 +389,73 @@ export async function generateCloneStreaming(
   }
 }
 
+// ── Proxy timeouts ─────────────────────────────────────────────────────────
+// Behind a reverse proxy (Cloudflare cuts at 100 s with 524; the N3XUS
+// maintenance Worker turns that into 503 `servidor_em_manutencao`) a long CPU
+// render loses its connection while the backend keeps going and saves the
+// take to history. The classic path then picks the take up from history
+// instead of failing a render that actually succeeded.
+
+const PROXY_TIMEOUT_STATUSES = new Set([502, 504, 520, 521, 522, 523, 524]);
+
+/** True for a gateway/proxy cut-off, not for an answer from the backend itself. */
+export function isProxyTimeout(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (PROXY_TIMEOUT_STATUSES.has(error.status)) return true;
+  const payload = error.payload as Record<string, unknown> | null;
+  return error.status === 503 && payload?.erro === 'servidor_em_manutencao';
+}
+
+export const HISTORY_POLL_MS = 10_000;
+/** Consecutive failed history reads before giving up (backend really down). */
+export const HISTORY_POLL_MAX_FAILURES = 6;
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new DOMException('Aborted', 'AbortError'));
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Poll history until a take that was not there before the request, for the
+ * same profile, shows up. Resolves null after repeated read failures; the
+ * caller's backstop signal bounds the total wait (rejects with AbortError).
+ */
+export async function waitForHistoryTake(
+  known: ReadonlySet<string>,
+  profileId: string | null,
+  signal: AbortSignal,
+): Promise<HistoryItem | null> {
+  let failures = 0;
+  for (;;) {
+    await sleep(HISTORY_POLL_MS, signal);
+    let items: HistoryItem[];
+    try {
+      items = await listHistory();
+      failures = 0;
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      failures += 1;
+      if (failures >= HISTORY_POLL_MAX_FAILURES) return null;
+      continue;
+    }
+    // History is newest first; the oldest new match is this request's take.
+    const fresh = items.filter(
+      (item) => !known.has(item.id) && (item.profile_id ?? null) === profileId && item.audio_path,
+    );
+    if (fresh.length) return fresh[fresh.length - 1];
+  }
+}
+
 /** Synthesize one take through the classic whole-file path. */
 export async function generateClone(
   input: CloneGenerateInput,
@@ -408,11 +476,44 @@ export async function generateClone(
   );
   const finishActivity = beginAppActivity('synthesis');
   try {
-    const res = await apiFetch('/generate', {
+    let res: Response;
+    const post = apiFetch('/generate', {
       method: 'POST',
       body: form,
       signal: controller.signal,
     });
+    // Web deployments sit behind a proxy. Ids already in history right now:
+    // if the proxy drops the connection, this request's take is the one that
+    // is NOT here. Read alongside the POST, awaited only on that failure.
+    const historyBefore: Promise<Set<string> | null> = __WEB_DEPLOYMENT__
+      ? listHistory().then(
+          (items) => new Set(items.map((item) => item.id)),
+          () => null,
+        )
+      : Promise.resolve(null);
+    try {
+      res = await post;
+    } catch (error) {
+      if (!isProxyTimeout(error)) throw error;
+      const known = await historyBefore;
+      if (!known) throw error;
+      const take = await waitForHistoryTake(known, input.profileId ?? null, controller.signal);
+      if (!take) throw error;
+      const audio = await apiFetch('/audio/' + encodeURIComponent(take.audio_path), {
+        signal: controller.signal,
+      });
+      const blob = await readAudioBody(audio, opts.onProgress);
+      return {
+        blob,
+        id: take.id,
+        audioPath: take.audio_path,
+        durationSeconds: take.duration_seconds,
+        genTimeSeconds: take.generation_time,
+        seed: take.seed,
+        routing: null,
+        dropped: null,
+      };
+    }
     const blob = await readAudioBody(res, opts.onProgress);
     return { blob, ...parseGenerateHeaders(res.headers) };
   } finally {

@@ -5,11 +5,16 @@ import {
   REF_HARD_MAX_SECONDS,
   generateClone,
   generateCloneStreaming,
+  HISTORY_POLL_MAX_FAILURES,
+  HISTORY_POLL_MS,
+  isProxyTimeout,
   shouldFallbackToClassic,
+  waitForHistoryTake,
   parseGenerateHeaders,
   sanitizeInstruct,
   toGenerateForm,
 } from './generate';
+import { ApiError } from './client';
 import type { CloneGenerateInput } from './types';
 import { BACKEND_GENERATE_BUDGET_S, generateAbortMs } from '@shared/utils/generateBudget';
 
@@ -478,4 +483,67 @@ it.each([
   } finally {
     translate.mockRestore();
   }
+});
+
+describe('proxy timeout recovery', () => {
+  const take = (id: string, profile_id: string | null) => ({
+    id,
+    text: 'x',
+    mode: 'clone',
+    language: null,
+    instruct: null,
+    profile_id,
+    audio_path: `${id}.wav`,
+    duration_seconds: 42.9,
+    generation_time: 397.6,
+    seed: 1,
+    starred: 0,
+    created_at: 1,
+  });
+
+  it('treats Cloudflare 52x and the maintenance Worker 503 as proxy cut-offs', () => {
+    expect(isProxyTimeout(new ApiError(524, 'x'))).toBe(true);
+    expect(isProxyTimeout(new ApiError(502, 'x'))).toBe(true);
+    expect(
+      isProxyTimeout(new ApiError(503, 'x', { erro: 'servidor_em_manutencao' } as never)),
+    ).toBe(true);
+    // A 503 from the backend itself (GPU pool busy) is a real answer.
+    expect(isProxyTimeout(new ApiError(503, 'busy', { detail: 'busy' } as never))).toBe(false);
+    expect(isProxyTimeout(new ApiError(400, 'x'))).toBe(false);
+    expect(isProxyTimeout(new Error('x'))).toBe(false);
+  });
+
+  it('waits for the new take of the same profile to land in history', async () => {
+    vi.useFakeTimers();
+    const responses = [
+      [take('old', 'p1')],
+      [take('other', 'p2'), take('old', 'p1')],
+      [take('new', 'p1'), take('other', 'p2'), take('old', 'p1')],
+    ];
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(responses.shift())));
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = waitForHistoryTake(new Set(['old']), 'p1', new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(HISTORY_POLL_MS * 3);
+    await expect(pending).resolves.toMatchObject({ id: 'new', audio_path: 'new.wav' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('gives up after repeated history failures', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', async () => new Response('down', { status: 502 }));
+    const pending = waitForHistoryTake(new Set(), 'p1', new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(HISTORY_POLL_MS * HISTORY_POLL_MAX_FAILURES);
+    await expect(pending).resolves.toBeNull();
+  });
+
+  it('stops waiting when the backstop aborts', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', async () => new Response('[]'));
+    const controller = new AbortController();
+    const pending = waitForHistoryTake(new Set(), 'p1', controller.signal);
+    const assertion = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(HISTORY_POLL_MS + 1);
+    controller.abort();
+    await assertion;
+  });
 });
